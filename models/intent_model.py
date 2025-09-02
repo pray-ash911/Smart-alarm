@@ -3,7 +3,9 @@ import os
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "../saved_models/intent_model")
+MODEL_PATH = os.path.join(BASE_DIR, "../saved_models/tinybert_intent_model/tinybert_intent_model")
+
+print("Loading Intent model from:", MODEL_PATH)
 
 try:
     tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True,max_length=128)

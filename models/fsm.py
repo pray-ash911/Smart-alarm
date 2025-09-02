@@ -25,6 +25,11 @@ class ConversationalAlarmFSM:
         self.max_retries = 3
         # For handling AM/PM follow-ups after ambiguous times
         self.partial_time_base = None
+        # Controls for regex fallback behavior (NER-first)
+        self.use_regex_fallback = True          # fill-only fallback enabled to capture missing entities
+        self.regex_override_ner = False         # never override NER outputs
+        # Remember last explicit time parsed from raw user text
+        self.last_explicit_time = None
 
         # Intent definitions with stories
         self.intent_stories = {
@@ -223,6 +228,7 @@ class ConversationalAlarmFSM:
         self.story_progress = []
         self.retry_count = 0
         self.partial_time_base = None
+        self.last_explicit_time = None
 
     def get_random_response(self, category):
         """Get a random response from a category"""
@@ -387,6 +393,196 @@ class ConversationalAlarmFSM:
             processed.append((token, tag))
 
         return processed
+
+    def extract_entities_from_text(self, text):
+        """Extract entities using full-text regex as a fallback to NER.
+
+        This helps when tokenization splits times like '8:00 am' into multiple tokens
+        and the model misses them. We keep it conservative to avoid over-extraction.
+        """
+        entities = {}
+
+        s = ' ' + text.strip() + ' '
+        s_lower = s.lower()
+
+        # Time: support 'h:mm am/pm', 'h am/pm', 'hh:mm', natural words, and durations
+        time_patterns = [
+            r"\b(\d{1,2}:\d{2})\s*(am|pm)\b",      # 8:00 am
+            r"\b(\d{1,2})\s*(am|pm)\b",            # 8 am
+            r"\b(\d{1,2}:\d{2})(am|pm)\b",         # 8:00am
+            r"\b(\d{1,2})(am|pm)\b",               # 8am
+            r"\b(\d{1,2}:\d{2})\b",               # 08:00
+        ]
+        natural_time_map = {
+            'noon': '12:00 PM', 'midnight': '12:00 AM',
+            'morning': '8:00 AM', 'afternoon': '2:00 PM',
+            'evening': '6:00 PM', 'night': '10:00 PM'
+        }
+        duration_patterns = [
+            r"\b(\d+(?:\.\d+)?)\s*(sec|second|seconds)\b",
+            r"\b(\d+(?:\.\d+)?)\s*(min|minute|minutes)\b",
+            r"\b(\d+(?:\.\d+)?)\s*(hr|hrs|hour|hours)\b",
+        ]
+
+        # Try explicit time with space am/pm first
+        m = re.search(time_patterns[0], s_lower)
+        if m and 'time' not in entities:
+            hour_min = m.group(1)
+            period = m.group(2).upper()
+            entities['time'] = f"{hour_min} {period}"
+        if 'time' not in entities:
+            m = re.search(time_patterns[1], s_lower)
+            if m:
+                entities['time'] = f"{int(m.group(1))}:00 {m.group(2).upper()}"
+        # Compact forms like 8:00am or 8am
+        if 'time' not in entities:
+            m = re.search(time_patterns[2], s_lower)
+            if m:
+                entities['time'] = f"{m.group(1)} {m.group(2).upper()}"
+        if 'time' not in entities:
+            m = re.search(time_patterns[3], s_lower)
+            if m:
+                entities['time'] = f"{int(m.group(1))}:00 {m.group(2).upper()}"
+        if 'time' not in entities:
+            m = re.search(time_patterns[4], s_lower)
+            if m:
+                # Convert 24h to 12h for consistency
+                try:
+                    hour, minute = map(int, m.group(1).split(':'))
+                    if hour == 0:
+                        entities['time'] = f"12:{minute:02d} AM"
+                    elif hour < 12:
+                        entities['time'] = f"{hour}:{minute:02d} AM"
+                    elif hour == 12:
+                        entities['time'] = f"12:{minute:02d} PM"
+                    else:
+                        entities['time'] = f"{hour - 12}:{minute:02d} PM"
+                except Exception:
+                    pass
+        if 'time' not in entities:
+            for nat, val in natural_time_map.items():
+                if f" {nat} " in s_lower:
+                    entities['time'] = val
+                    break
+        if 'time' not in entities:
+            for pat in duration_patterns:
+                dm = re.search(pat, s_lower)
+                if dm:
+                    num = float(dm.group(1))
+                    unit = dm.group(2)
+                    if 'sec' in unit:
+                        entities['time'] = f"{num} seconds"
+                    elif 'min' in unit:
+                        entities['time'] = f"{num} minutes"
+                    else:
+                        entities['time'] = f"{num} hours"
+                    break
+
+        # Date: today/tomorrow/weekday and simple numeric forms
+        if 'date' not in entities:
+            weekdays = '(monday|tuesday|wednesday|thursday|friday|saturday|sunday)'
+            if re.search(r"\b(today|tomorrow)\b", s_lower):
+                m = re.search(r"\b(today|tomorrow)\b", s_lower)
+                val = m.group(1)
+                if val == 'today':
+                    entities['date'] = datetime.now().strftime('%Y-%m-%d')
+                else:
+                    entities['date'] = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
+            elif re.search(rf"\b{weekdays}\b", s_lower):
+                m = re.search(rf"\b{weekdays}\b", s_lower)
+                day = m.group(1)
+                wd = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday']
+                target = wd.index(day)
+                now = datetime.now()
+                delta = (target - now.weekday() + 7) % 7
+                if delta == 0:
+                    delta = 7
+                entities['date'] = (now + timedelta(days=delta)).strftime('%Y-%m-%d')
+            else:
+                m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", s_lower)
+                if m:
+                    entities['date'] = m.group(1)
+
+        # Repeat: common frequencies and 'every X'
+        if 'repeat' not in entities:
+            if re.search(r"\b(daily|weekly|monthly|yearly|weekdays|weekends)\b", s_lower):
+                m = re.search(r"\b(daily|weekly|monthly|yearly|weekdays|weekends)\b", s_lower)
+                entities['repeat'] = m.group(1)
+            else:
+                m = re.search(r"\bevery\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", s_lower)
+                if m:
+                    entities['repeat'] = f"every_{m.group(1)}"
+
+        # Label: infer from patterns like 'alarm for X at' or 'alarm called X'
+        if 'label' not in entities:
+            # called/named pattern
+            m = re.search(r"\balarm\s+(?:called|named)\s+([a-zA-Z][\w\- ]{1,40})\b", s_lower)
+            if m:
+                cand = m.group(1).strip()
+                cand = re.sub(r"\s+", " ", cand).strip()
+                # drop if stopword-like
+                if cand not in {'set','alarm','for','at','on','to'}:
+                    entities['label'] = cand
+            else:
+                # for X at/on/by pattern
+                m = re.search(r"\balarm\s+for\s+(.+?)\s+(?:at|on|by|around)\b", s_lower)
+                if m:
+                    cand = m.group(1).strip()
+                    # Clean fillers and time-like tails
+                    cand = re.sub(r"\b(the|a|an|my|this|that|alarm)\b", " ", cand)
+                    cand = re.sub(r"\b\d{1,2}(:\d{2})?(?:\s*(am|pm))?\b", " ", cand)
+                    cand = re.sub(r"\s+", " ", cand).strip()
+                    if cand and cand not in {'set','alarm','for','at','on','to'}:
+                        entities['label'] = cand
+                else:
+                    # generic 'alarm for X' at sentence end
+                    m = re.search(r"\balarm\s+for\s+([a-zA-Z][\w\- ]{1,40})(?:\b|[\.!?,])", s_lower)
+                    if m:
+                        cand = m.group(1).strip()
+                        cand = re.sub(r"\b(the|a|an|my|this|that|alarm)\b", " ", cand)
+                        cand = re.sub(r"\s+", " ", cand).strip()
+                        if cand and cand not in {'set','alarm','for','at','on','to'}:
+                            entities['label'] = cand
+                    else:
+                        # fallback: between 'for' and time anywhere
+                        m_for = re.search(r"\bfor\s+(.+?)\s+(?:at|on)\b", s_lower)
+                        if m_for:
+                            cand = m_for.group(1).strip()
+                            cand = re.sub(r"\b(the|a|an|my|this|that|alarm)\b", " ", cand)
+                            cand = re.sub(r"\b\d{1,2}(:\d{2})?(?:\s*(am|pm))?\b", " ", cand)
+                            cand = re.sub(r"\s+", " ", cand).strip()
+                            if cand and cand not in {'set','alarm','for','at','on','to'}:
+                                entities['label'] = cand
+                        else:
+                            # patterns like 'set X alarm' or 'X alarm'
+                            m2 = re.search(r"\bset\s+([a-zA-Z][\w\- ]{1,40})\s+alarm\b", s_lower)
+                            if not m2:
+                                m2 = re.search(r"\b([a-zA-Z][\w\- ]{1,40})\s+alarm\b", s_lower)
+                            if m2:
+                                cand = m2.group(1).strip()
+                                cand = re.sub(r"\b(the|a|an|my|this|that|alarm)\b", " ", cand)
+                                cand = re.sub(r"\s+", " ", cand).strip()
+                                if cand and cand not in {'set','alarm','for','at','on','to'}:
+                                    entities['label'] = cand
+
+        if 'time' not in entities:
+            m = re.search(time_patterns[4], s_lower)
+            if m:
+                # Convert 24h to 12h for consistency
+                try:
+                    hour, minute = map(int, m.group(1).split(':'))
+                    if hour == 0:
+                        entities['time'] = f"12:{minute:02d} AM"
+                    elif hour < 12:
+                        entities['time'] = f"{hour}:{minute:02d} AM"
+                    elif hour == 12:
+                        entities['time'] = f"12:{minute:02d} PM"
+                    else:
+                        entities['time'] = f"{hour - 12}:{minute:02d} PM"
+                except Exception:
+                    pass
+
+        return entities
 
     def pattern_based_ner(self, text):
         """Conversational pattern-based NER"""
@@ -580,10 +776,20 @@ class ConversationalAlarmFSM:
             return None, "What would you like to call this alarm? Give it a name like 'workout', 'meeting', or 'medicine'."
 
         # Clean the label
-        filler_words = {'the', 'a', 'an', 'my', 'this', 'called', 'named', 'alarm'}
+        filler_words = {
+            'the','a','an','my','this','that','called','named','alarm','set','for','at','on','to','please','can','could','would','will'
+        }
+        # Basic profanity filter list (extend as needed)
+        profanity = {
+            'fuck','shit','bitch','bastard','asshole','dick','cunt','slut','whore',
+            'fucker','motherfucker','bullshit','dumbass','jackass','piss','cock','fag'
+        }
         words = []
         for word in label_str.strip().split():
             clean_word = re.sub(r'[^\w\s]', '', word.lower())
+            # Block profane words
+            if clean_word in profanity:
+                return None, "Let's keep it friendly. Please choose a different label (e.g., 'workout', 'meeting')."
             if clean_word not in filler_words and len(clean_word) > 0:
                 words.append(word)
 
@@ -594,7 +800,80 @@ class ConversationalAlarmFSM:
         cand_lower = candidate.lower()
         if re.fullmatch(r"\d+", cand_lower) or re.fullmatch(r"\d{1,2}:\d{2}", cand_lower) or re.fullmatch(r"\d{1,2}(am|pm)", cand_lower):
             return None, "Label can't be just a number or time. Please give it a name like 'food' or 'meeting'."
+        # Final profanity check on combined candidate
+        if any(tok in profanity for tok in re.findall(r"[a-zA-Z]+", cand_lower)):
+            return None, "Let's keep it friendly. Please choose a different label (e.g., 'workout', 'meeting')."
         return candidate, None
+
+    def _normalize_time_string(self, s):
+        """Normalize time strings like '7 13 pm' -> '7:13 PM', '9 00 am' -> '9:00 AM'."""
+        if not s:
+            return s
+        txt = str(s).strip().lower()
+        # pattern: H MM [am|pm]
+        m = re.match(r'^(\d{1,2})\s+(\d{2})\s*(am|pm)?$', txt)
+        if m:
+            h, mnt, period = m.groups()
+            if period:
+                return f"{int(h)}:{mnt} {period.upper()}"
+            return f"{int(h)}:{mnt}"
+        # pattern: H:MM[am|pm] without space
+        m = re.match(r'^(\d{1,2}):(\d{2})(am|pm)$', txt)
+        if m:
+            h, mnt, period = m.groups()
+            return f"{int(h)}:{mnt} {period.upper()}"
+        # already H:MM am/pm
+        m = re.match(r'^(\d{1,2}):(\d{2})\s*(am|pm)$', txt)
+        if m:
+            h, mnt, period = m.groups()
+            return f"{int(h)}:{mnt} {period.upper()}"
+        # compact H[am|pm]
+        m = re.match(r'^(\d{1,2})(am|pm)$', txt)
+        if m:
+            h, period = m.groups()
+            return f"{int(h)}:00 {period.upper()}"
+        # spaced H [am|pm]
+        m = re.match(r'^(\d{1,2})\s*(am|pm)$', txt)
+        if m:
+            h, period = m.groups()
+            return f"{int(h)}:00 {period.upper()}"
+        return s
+
+    def _sanitize_final_time(self, s):
+        """Fix malformed times like '19:00 PM' -> '7:00 PM'."""
+        if not s:
+            return s
+        txt = str(s).strip()
+        m = re.match(r'^(\d{1,2}):(\d{2})\s*(AM|PM)$', txt, flags=re.IGNORECASE)
+        if not m:
+            return s
+        h = int(m.group(1))
+        minute = int(m.group(2))
+        period = m.group(3).upper()
+        # If hour is 0 or >12 with AM/PM, convert to 12-hour
+        if h == 0:
+            return f"12:{minute:02d} AM"
+        if h > 12:
+            return f"{h - 12}:{minute:02d} {period}"
+        return f"{h}:{minute:02d} {period}"
+
+    def _extract_explicit_time_from_text(self, text):
+        """Extract explicit 'h:mm am/pm' or 'h am/pm' from raw text to a normalized form."""
+        if not text:
+            return None
+        s = ' ' + str(text).strip().lower() + ' '
+        m = re.search(r"\b(\d{1,2}):(\d{2})\s*(am|pm)\b", s)
+        if m:
+            h = int(m.group(1))
+            mnt = int(m.group(2))
+            per = m.group(3).upper()
+            return f"{h}:{mnt:02d} {per}"
+        m = re.search(r"\b(\d{1,2})\s*(am|pm)\b", s)
+        if m:
+            h = int(m.group(1))
+            per = m.group(2).upper()
+            return f"{h}:00 {per}"
+        return None
 
     def get_entity_prompt(self, field):
         """Get contextual prompt for missing entity"""
@@ -628,6 +907,10 @@ class ConversationalAlarmFSM:
 
         # Store in conversation history
         self.conversation_history.append({"user": user_input, "timestamp": datetime.now()})
+        # Capture explicit time for this turn
+        explicit_now = self._extract_explicit_time_from_text(user_input)
+        if explicit_now:
+            self.last_explicit_time = explicit_now
 
         # Handle special commands
         if user_input.lower() in ["help", "?", "what can you do"]:
@@ -662,11 +945,19 @@ class ConversationalAlarmFSM:
                 entities[tag[2:]] = token
             elif tag.startswith('i-') and tag[2:] in entities:
                 entities[tag[2:]] += ' ' + token
+        # Fallback extraction from raw text (fill missing only, never override NER)
+        if self.use_regex_fallback:
+            fallback = self.extract_entities_from_text(user_input)
+            for k, v in fallback.items():
+                if k not in entities or not entities.get(k):
+                    entities[k] = v
         self.entities = entities
 
         # Validate entities
         for entity_type in ['time', 'date', 'repeat', 'label']:
             if entity_type in self.entities:
+                if entity_type == 'time':
+                    self.entities['time'] = self._normalize_time_string(self.entities['time'])
                 val, err = getattr(self, f'validate_{entity_type}')(self.entities[entity_type])
                 if err:
                     self.entities.pop(entity_type)
@@ -689,6 +980,10 @@ class ConversationalAlarmFSM:
             prompt = self.get_entity_prompt(self.missing_fields[0])
             return f"{acknowledgment} {prompt}"
         else:
+            if 'time' in self.entities:
+                if self.last_explicit_time:
+                    self.entities['time'] = self.last_explicit_time
+                self.entities['time'] = self._sanitize_final_time(self.entities['time'])
             self.state = "CONFIRMING"
             return self.generate_confirmation()
 
@@ -728,8 +1023,14 @@ class ConversationalAlarmFSM:
                     self.state = "CONFIRMING"
                     return f"{acknowledgment} {field.title()}: {val}\n\n{self.generate_confirmation()}"
 
-        # Validate the input
-        val, err = getattr(self, f'validate_{field}')(user_input)
+        # Try extracting the field from free text first
+        extracted = self.extract_entities_from_text(user_input)
+        candidate = extracted.get(field)
+        # Validate the input (prefer extracted if present)
+        val_input = candidate if candidate is not None else user_input
+        if field == 'time':
+            val_input = self._normalize_time_string(val_input)
+        val, err = getattr(self, f'validate_{field}')(val_input)
 
         if err:
             # If time is ambiguous, remember the numeric base so we can accept AM/PM next
@@ -753,6 +1054,10 @@ class ConversationalAlarmFSM:
             return f"{acknowledgment} {field.title()}: {val}\n\n{next_prompt}"
         else:
             self.state = "CONFIRMING"
+            if 'time' in self.entities:
+                if self.last_explicit_time:
+                    self.entities['time'] = self.last_explicit_time
+                self.entities['time'] = self._sanitize_final_time(self.entities['time'])
             return f"{acknowledgment} {field.title()}: {val}\n\n{self.generate_confirmation()}"
 
     def handle_confirmation(self, user_input):
