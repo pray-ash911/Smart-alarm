@@ -19,7 +19,7 @@ Tech Stack
 
 * Backend: Flask (Python)
 * NLP Models: TinyBERT (Transformers)
-* FSM & Dialogue Management: Custom fsm.py
+* FSM And Dialogue Management: Custom fsm.py
 * Database: SQLite
 * Frontend: HTML, CSS, JavaScript (chat UI in templates/index.html)
 * Alarm Management: Custom alarm\_manager.py with datetime
@@ -27,7 +27,7 @@ Tech Stack
 How It Works
 
 1. User Input → The chatbot frontend sends a message to Flask
-2. Intent & NER → TinyBERT extracts the user’s intent and entities (time, date, etc.)
+2. Intent And NER → TinyBERT extracts the user’s intent and entities (time, date, etc.)
 3. FSM Processing → The FSM manages conversation context, slot filling, and validation
 4. Alarm Setting → If the intent is to set an alarm, details are passed to the AlarmManager
 5. Alarm Check → Flask exposes /check-alarms for frontend polling to trigger alarms in real-time
